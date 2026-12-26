@@ -523,6 +523,46 @@ describe("beginTurn 状态机", () => {
     expect(frames[frames.length - 1]).toBe("[DONE]")
   })
 
+  test("WS：原生客户端工具调用参数为空时，正文 tool_call 块的完整参数优先下发", async () => {
+    const block = '抱歉，我先查一下。\n```tool_call\n{"name":"web_search","arguments":{"query":"HongKongDoll"}}\n```'
+    const events = [
+      {
+        type: "messages",
+        messages: [
+          {
+            id: "m2",
+            type: "assistant",
+            text: block,
+            content: [{ type: "tool", name: "web_search", state: { status: "error", input: {} }, id: "call_native02" }],
+            time: { created: 100, completed: 200 },
+          },
+          { id: "idle1", type: "idle", time: { created: 200 } },
+        ],
+      },
+    ]
+    const response = beginTurn({
+      api: { call: async () => { throw new Error("unexpected api call") } },
+      projectId: "proj-1",
+      modelId: "free",
+      channel: scriptedChannel(events),
+      pre: [],
+      initialIds: new Set(),
+      snapshotStatus: null,
+      submittedId: "",
+      parseTools: true,
+      clientToolNames: ["search_tools", "web_search"],
+    })
+    const frames = parseSse(await response.text())
+    expect(collect(frames).content).toBe("")
+    const toolFrames = frames.filter((f) => f !== "[DONE]" && f.choices?.[0]?.delta?.tool_calls)
+    const first = toolFrames[0].choices[0].delta.tool_calls[0]
+    expect(first.function).toEqual({ name: "web_search", arguments: "" })
+    const args = toolFrames.slice(1).map((f) => f.choices[0].delta.tool_calls[0].function.arguments).join("")
+    expect(args).toBe('{"query":"HongKongDoll"}')
+    const finish = frames.find((f) => f !== "[DONE]" && f.choices?.[0]?.finish_reason)
+    expect(finish.choices[0].finish_reason).toBe("tool_calls")
+  })
+
   test("WS：重复的客户端原生工具调用（name+arguments 相同）只下发一次", async () => {
     const part = (id) => ({ type: "tool", name: "search_tools", state: { status: "error", input: {} }, id })
     const events = [

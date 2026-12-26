@@ -1,6 +1,6 @@
 # magpie-freecode — Agent2API 的 freecode.sh 脚本插件
 
-![version](https://img.shields.io/badge/version-0.2.5-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+![version](https://img.shields.io/badge/version-0.2.6-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 仓库：<https://github.com/zhq734/magpie-freecode>（打有 `magpie-plugin` topic，可在 Agent2API / Magpie 插件市场第三方区发现）
 

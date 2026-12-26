@@ -875,7 +875,8 @@ export function beginTurn(prepared) {
   const toolParser = parseTools
     ? createToolCallParser({
         onContent: (text) => {
-          if (text) emitChunk({ content: text })
+          // 已拦截到原生客户端工具调用时，推托正文不下发（最终以 tool_calls 收尾）
+          if (text && !state.nativeCalls.size) emitChunk({ content: text })
         },
         onToolCall: (call) => emitToolCall(call),
       })
@@ -888,10 +889,10 @@ export function beginTurn(prepared) {
     const diff = text.slice(state.sentRaw.length)
     state.sentRaw = text
     state.received = true
-    // 本轮已拦截到客户端工具的原生调用：后续推托正文不再下发（最终以 tool_calls 收尾）
-    if (state.nativeCalls.size) return
+    // 已拦截到客户端工具的原生调用：推托正文不再下发（最终以 tool_calls 收尾）；
+    // 但正文里的 ```tool_call 块仍要解析——原生 part 的 input 可能是空对象（平台报 No tool named），完整参数往往只在正文块里
     if (toolParser) toolParser.push(diff)
-    else emitChunk({ content: diff })
+    else if (!state.nativeCalls.size) emitChunk({ content: diff })
   }
   /** 思考全文 diff：仅发追加部分（reasoning_content 通道） */
   function emitReasoning(full) {
