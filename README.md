@@ -1,6 +1,6 @@
 # magpie-freecode — Agent2API 的 freecode.sh 脚本插件
 
-![version](https://img.shields.io/badge/version-0.2.7-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+![version](https://img.shields.io/badge/version-0.2.9-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 仓库：<https://github.com/zhq734/magpie-freecode>（打有 `magpie-plugin` topic，可在 Agent2API / Magpie 插件市场第三方区发现）
 
@@ -20,11 +20,9 @@
   接口失败或未登录时回退静态 5 模型（free / muse-ember / gpt-astra / ergo / gemini-neon）。
   注意：当前免费账号的 funded 列表只有 `free`（DeepSeek 4.1 Flash 12-14）；A2P 对新发现模型默认停用，
   需在「模型管理」里启用（或打开自动启用）后才可调用。
-- **收发消息**：每个新会话优先在最近使用的已有项目内新建对话（`POST /projects/:id/chats`，与网页端「新对话」同一接口，不消耗每日新建项目配额），
-  提交走 `POST /projects/:id/chats/:chat/prompt`；没有可复用项目时才 `POST /projects` 新建项目并走 `POST /projects/:id/prompt`。
+- **收发消息**：每次对话在 freecode 创建/复用项目（`POST /projects` + `POST /projects/:id/prompt`），
   订阅项目事件流 `wss://api.freecode.sh/api/workspace/projects/:id/events?history=page&v=2`，
-  把 `delta` / `messages` / `status` 事件转成 OpenAI `chat.completion.chunk` SSE；WS 不可用时回退 1.5s 轮询
-  （chat 会话轮询 `GET /projects/:id/chats/:chat?history=page`，老会话轮询项目快照）。
+  把 `delta` / `messages` / `status` 事件转成 OpenAI `chat.completion.chunk` SSE；WS 不可用时回退 1.5s 轮询。
 - **思考信息**：`delta(part=reasoning)`、`messages.reasoningDelta`（liveReasoning）与消息 `content[type=reasoning]`
   三条来源按先到者输出，剥掉 `[freecode:neon-summary]` 前缀后走 `delta.reasoning_content`。
   （上游 usage 的 `reasoning` 计数常为 0，属于上游统计口径，不影响思考文本返回。）
@@ -82,13 +80,9 @@
   系统提示等固定内容本身超限时优先裁剪 system 提示（保留头 30% 与尾 70%，至少给正文与工具定义留出最小空间），不再直接报 400。
 - **会话映射只在提交成功后写入**：避免提交失败留下空项目映射，下次请求会重新建项目。
 - **图片限制**：单张解码后 ≤ 2MB，超出直接返回 400（插件不做压缩）；远程 http(s) 图片由插件下载（10 秒超时）。
-- **会话复用**：按 `system + 首条 user` 的哈希把会话映射到 freecode 项目与项目内对话（存 `sessions.json`）：新建项目时发送
+- **会话复用**：按 `system + 首条 user` 的哈希把会话映射到 freecode 项目（存 `sessions.json`）：新建项目时发送
   system + 工具定义 + 全量对话历史，复用项目时只发最后一条 assistant 之后的新消息（用户输入或工具结果）；
-  命中 `session_not_fresh` 时会自动重建项目并发送全量历史重试一次。老版本只映射到项目的会话继续走项目默认对话（`/projects/:id/prompt`）。
-- **每日新建项目配额**：freecode 按出口网络限制每天新建项目的数量（约 8 个，次日 00:00 UTC 即北京时间 08:00 重置），
-  用完时 `POST /projects` 返回 429 `Too many projects have been created from this network today`，删除旧项目也不会退还配额。
-  插件默认在已有项目内新建对话来避开这项配额；真的需要新建项目且配额已满时，错误会转成 **400**（`project_daily_quota`）并透出上游原文，
-  避免宿主把整条 freecode 路由按 429 冷却到重置时刻。
+  命中 `session_not_fresh` 时会自动重建项目并发送全量历史重试一次。
 - **项目数上限（20-project limit）自动回收**：freecode 每个账号最多保留 20 个项目，插件为每个新会话新建一个项目。
   新建项目遇到 `20-project limit` 时，插件会按 `sessions.json` 的最近使用时间自动 `DELETE` 最久未用的旧会话项目（单次请求最多回收 3 个、不回收当前会话），
   清理映射后重试新建；删除被限流（`project_delete_rate_limited`）时按上游 `retryAfterMs` 等待（默认 5 秒、最多 6 秒）重试一次。

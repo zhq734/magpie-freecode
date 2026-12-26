@@ -1015,8 +1015,6 @@ describe("20-project limit 自动回收（src/chat.mjs）", () => {
     }
     let creates = 0
     const env = await setupRecycle(sessions, (method, path) => {
-      // 项目都已失效：建 chat 接口全部 404，回退到新建项目路径
-      if (method === "POST" && path.endsWith("/chats")) return json(404, { message: "project not found" })
       if (method === "POST" && path === "/api/workspace/projects") {
         creates += 1
         return creates === 1 ? json(429, LIMIT_BODY) : json(200, { project: { id: "proj-new" } })
@@ -1030,15 +1028,10 @@ describe("20-project limit 自动回收（src/chat.mjs）", () => {
     try {
       const prepared = await _internal.prepareChat(env.options)
       expect(prepared.projectId).toBe("proj-new")
-      expect(prepared.chatId).toBeNull()
-      expect(env.calls.slice(0, 7)).toEqual([
-        "POST /api/workspace/projects/proj-recent/chats",
-        "POST /api/workspace/projects/proj-mid/chats",
-        "POST /api/workspace/projects/proj-old/chats",
+      expect(env.calls.slice(0, 3)).toEqual([
         "POST /api/workspace/projects",
         "DELETE /api/workspace/projects/proj-old",
         "POST /api/workspace/projects",
-        "POST /api/workspace/projects/proj-new/prompt",
       ])
       const store = createSessionStore(env.dir)
       expect(store.get("u-rec", "k-old")).toBeNull()
@@ -1073,7 +1066,6 @@ describe("20-project limit 自动回收（src/chat.mjs）", () => {
     let creates = 0
     let deletes = 0
     const env = await setupRecycle(sessions, (method, path) => {
-      if (method === "POST" && path.endsWith("/chats")) return json(404, { message: "project not found" })
       if (method === "POST" && path === "/api/workspace/projects") {
         creates += 1
         return creates === 1 ? json(429, LIMIT_BODY) : json(200, { project: { id: "proj-new" } })
@@ -1099,7 +1091,6 @@ describe("20-project limit 自动回收（src/chat.mjs）", () => {
 
     let deletes2 = 0
     const env2 = await setupRecycle(sessions, (method, path) => {
-      if (method === "POST" && path.endsWith("/chats")) return json(404, { message: "project not found" })
       if (method === "POST" && path === "/api/workspace/projects") return json(429, LIMIT_BODY)
       if (method === "DELETE" && path === "/api/workspace/projects/proj-old") {
         deletes2 += 1
@@ -1118,135 +1109,6 @@ describe("20-project limit 自动回收（src/chat.mjs）", () => {
     } finally {
       env2.restore()
     }
-  })
-
-  describe("项目内新建对话（避开每日新建项目配额）", () => {
-    const DAILY_BODY = { message: "Too many projects have been created from this network today. Please try again after the daily reset." }
-    const accepted = { accepted: true, acceptedAt: Date.now(), submittedPrompt: { id: "m-sub" } }
-
-    test("新会话优先在最近使用的已有项目内 POST /projects/:id/chats 并走 chat prompt", async () => {
-      const sessions = {
-        "u-rec": {
-          "k-old": { projectId: "proj-old", at: 100 },
-          "k-new": { projectId: "proj-recent", at: 300, chatId: "ses_old" },
-        },
-      }
-      const env = await setupRecycle(sessions, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects/proj-recent/chats") {
-          return json(201, { id: "chat-new-1", projectId: "proj-recent", name: "New chat", main: false })
-        }
-        if (method === "POST" && path === "/api/workspace/projects/proj-recent/chats/chat-new-1/prompt") return json(200, accepted)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const prepared = await _internal.prepareChat(env.options)
-        expect(prepared.projectId).toBe("proj-recent")
-        expect(prepared.chatId).toBe("chat-new-1")
-        expect(env.calls).toEqual([
-          "POST /api/workspace/projects/proj-recent/chats",
-          "POST /api/workspace/projects/proj-recent/chats/chat-new-1/prompt",
-        ])
-        const key = await sessionKey("", "你好")
-        const record = createSessionStore(env.dir).get("u-rec", key)
-        expect(record?.projectId).toBe("proj-recent")
-        expect(record?.chatId).toBe("chat-new-1")
-      } finally {
-        env.restore()
-      }
-    })
-
-    test("已有 chatId 映射直接复用 chat，不新建", async () => {
-      const key0 = await sessionKey("", "你好")
-      const sessions = { "u-rec": { [key0]: { projectId: "proj-recent", chatId: "chat-old", at: 300 } } }
-      const env = await setupRecycle(sessions, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects/proj-recent/chats/chat-old/prompt") return json(200, accepted)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const prepared = await _internal.prepareChat(env.options)
-        expect(prepared.projectId).toBe("proj-recent")
-        expect(prepared.chatId).toBe("chat-old")
-        expect(env.calls).toEqual(["POST /api/workspace/projects/proj-recent/chats/chat-old/prompt"])
-      } finally {
-        env.restore()
-      }
-    })
-
-    test("老映射（无 chatId）保持走项目默认对话 /projects/:id/prompt", async () => {
-      const key0 = await sessionKey("", "你好")
-      const sessions = { "u-rec": { [key0]: { projectId: "proj-old", at: 100 } } }
-      const env = await setupRecycle(sessions, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects/proj-old/prompt") return json(200, accepted)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const prepared = await _internal.prepareChat(env.options)
-        expect(prepared.projectId).toBe("proj-old")
-        expect(prepared.chatId).toBeNull()
-        expect(env.calls).toEqual(["POST /api/workspace/projects/proj-old/prompt"])
-      } finally {
-        env.restore()
-      }
-    })
-
-    test("最近项目已失效（404）时换下一个已有项目建 chat", async () => {
-      const sessions = {
-        "u-rec": {
-          "k-old": { projectId: "proj-old", at: 100 },
-          "k-new": { projectId: "proj-dead", at: 300 },
-        },
-      }
-      const env = await setupRecycle(sessions, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects/proj-dead/chats") return json(404, { message: "not found" })
-        if (method === "POST" && path === "/api/workspace/projects/proj-old/chats") {
-          return json(201, { id: "chat-2", projectId: "proj-old" })
-        }
-        if (method === "POST" && path === "/api/workspace/projects/proj-old/chats/chat-2/prompt") return json(200, accepted)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const prepared = await _internal.prepareChat(env.options)
-        expect(prepared.projectId).toBe("proj-old")
-        expect(prepared.chatId).toBe("chat-2")
-        expect(env.calls).toEqual([
-          "POST /api/workspace/projects/proj-dead/chats",
-          "POST /api/workspace/projects/proj-old/chats",
-          "POST /api/workspace/projects/proj-old/chats/chat-2/prompt",
-        ])
-      } finally {
-        env.restore()
-      }
-    })
-
-    test("新建项目遇每日新建配额（429）转 400 且透出原文", async () => {
-      const env = await setupRecycle({}, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects") return json(429, DAILY_BODY)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const error = await prepareError(env.options)
-        expect(error?.status).toBe(400)
-        expect(error?.code).toBe("project_daily_quota")
-        expect(error?.message).toContain("Too many projects have been created")
-      } finally {
-        env.restore()
-      }
-    })
-
-    test("建 chat 遇每日新建配额（429）同样转 400", async () => {
-      const sessions = { "u-rec": { "k-old": { projectId: "proj-old", at: 100 } } }
-      const env = await setupRecycle(sessions, (method, path) => {
-        if (method === "POST" && path === "/api/workspace/projects/proj-old/chats") return json(429, DAILY_BODY)
-        throw new Error(`unexpected ${method} ${path}`)
-      })
-      try {
-        const error = await prepareError(env.options)
-        expect(error?.status).toBe(400)
-        expect(error?.code).toBe("project_daily_quota")
-      } finally {
-        env.restore()
-      }
-    })
   })
 })
 
