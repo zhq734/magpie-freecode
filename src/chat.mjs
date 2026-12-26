@@ -226,13 +226,18 @@ export function createSessionStore(directory) {
         save()
       }
     },
-    /** 列出某账号的全部会话映射（按 at 从旧到新排序，供 20-project limit 回收最久未用项目） */
+    /** 列出某账号的全部会话映射（按 at 从旧到新排序，供回收项目与复用项目内新建 chat） */
     entries(uid) {
       load()
       const map = data?.[uid]
       if (!map || typeof map !== "object") return []
       return Object.entries(map)
-        .map(([key, value]) => ({ key, projectId: value?.projectId ? String(value.projectId) : "", at: Number(value?.at) || 0 }))
+        .map(([key, value]) => ({
+          key,
+          projectId: value?.projectId ? String(value.projectId) : "",
+          chatId: value?.chatId ? String(value.chatId) : "",
+          at: Number(value?.at) || 0,
+        }))
         .filter((item) => item.projectId)
         .sort((a, b) => a.at - b.at)
     },
@@ -263,6 +268,26 @@ function safeUid(auth) {
  */
 function isProjectLimit(error) {
   return /project limit/i.test(String(error?.message || ""))
+}
+
+/**
+ * 判断错误是否是 freecode 每日新建项目配额耗尽（按出口网络计，北京时间次日 08:00 重置）。
+ * 参数 error: api.call 抛出的错误；返回布尔值。
+ */
+function isDailyQuota(error) {
+  return /too many projects have been created/i.test(String(error?.message || ""))
+}
+
+/**
+ * 把每日新建项目配额错误转成 status=400 并透出上游原文
+ * （避免宿主按 429 把整条路由冷却到次日重置时刻）。
+ * 参数 error: api.call 抛出的错误；返回 Error。
+ */
+function dailyQuotaError(error) {
+  return Object.assign(
+    new Error(`freecode 今日新建项目配额已用完（北京时间次日 08:00 重置）；请继续使用已有会话，或在网页端已有项目内新建对话。上游原文：${error?.message || error}`),
+    { status: 400, code: "project_daily_quota" },
+  )
 }
 
 /**
@@ -340,6 +365,7 @@ async function ensureProject(api, store, uid, key, prompt, signal) {
       const projectId = res?.project?.id || res?.projectId || res?.id || clientId
       return { projectId: String(projectId), created: true }
     } catch (error) {
+      if (isDailyQuota(error)) throw dailyQuotaError(error)
       if (!isProjectLimit(error)) throw error
       const candidate = store.entries(uid).find((item) => item.key !== key)
       if (!candidate || recycled >= PROJECT_RECYCLE_MAX) {
@@ -356,6 +382,64 @@ async function ensureProject(api, store, uid, key, prompt, signal) {
       }
     }
   }
+}
+
+/**
+ * 在已有项目内新建一个 chat（与 freecode 网页端「新对话」同一接口 POST /projects/:id/chats，不消耗每日新建项目配额）。
+ * 按最近使用顺序尝试各映射项目，项目已失效（404/403）时换下一个；全部不可用返回 null（调用方回退新建项目）。
+ * 参数 api: createApi 的返回值；参数 store: 会话存储；参数 uid: 账号；参数 signal: 取消信号；
+ * 返回 { projectId, chatId } 或 null。
+ */
+async function ensureChatInExistingProject(api, store, uid, signal) {
+  const candidates = store.entries(uid).reverse()
+  const tried = new Set()
+  for (const item of candidates) {
+    if (tried.has(item.projectId)) continue
+    tried.add(item.projectId)
+    const clientId = crypto.randomUUID()
+    try {
+      const res = await api.call("POST", `/projects/${encodeURIComponent(item.projectId)}/chats`, {
+        body: { id: clientId },
+        signal,
+      })
+      const chatId = res?.chat?.id || res?.id || res?.chatId || clientId
+      console.log(`[freecode] 复用项目 ${item.projectId} 新建对话 ${chatId}`)
+      return { projectId: item.projectId, chatId: String(chatId) }
+    } catch (error) {
+      if (error?.status === 404 || error?.status === 403) continue
+      throw error
+    }
+  }
+  return null
+}
+
+/**
+ * 获取或创建会话对应的 freecode 项目与对话：
+ * - 已有映射直接复用（老映射没有 chatId 时沿用项目默认对话 /projects/:id/prompt）；
+ * - 新会话优先在最近使用的已有项目内 POST /projects/:id/chats 新建对话（网页端「新对话」路径，不消耗每日新建项目配额）；
+ * - 没有可复用项目时才新建项目（沿用 20-project limit 自动回收逻辑）。
+ * 参数 api: createApi 的返回值；参数 store: 会话存储；参数 uid/key: 账号与会话键；
+ * 参数 prompt: 提取后的提示词；参数 signal: 取消信号；
+ * 返回 { projectId, chatId, created }。
+ */
+async function ensureSession(api, store, uid, key, prompt, signal) {
+  const existing = store.get(uid, key)
+  if (existing?.projectId) {
+    return {
+      projectId: String(existing.projectId),
+      chatId: existing.chatId ? String(existing.chatId) : null,
+      created: false,
+    }
+  }
+  try {
+    const created = await ensureChatInExistingProject(api, store, uid, signal)
+    if (created) return { ...created, created: true }
+  } catch (error) {
+    if (isDailyQuota(error)) throw dailyQuotaError(error)
+    throw error
+  }
+  const project = await ensureProject(api, store, uid, key, prompt, signal)
+  return { projectId: project.projectId, chatId: null, created: project.created }
 }
 
 /**
@@ -742,13 +826,15 @@ async function prepareChat({
   }
 
   const record = store.get(uid, key)
-  let project = record?.projectId ? { projectId: String(record.projectId), created: false } : null
+  let project = record?.projectId
+    ? { projectId: String(record.projectId), chatId: record.chatId ? String(record.chatId) : null, created: false }
+    : null
   const rawTurn = turnFor(project ? record : null)
   let imagesResolved = await resolveImageFiles(rawTurn.images, { signal })
   let turn = fitTurn(rawTurn, imagesResolved.omitted)
   if (!turn.text.trim() && !turn.images.length) throw Object.assign(new Error("消息内容为空"), { status: 400 })
 
-  if (!project) project = await ensureProject(api, store, uid, key, prompt, signal)
+  if (!project) project = await ensureSession(api, store, uid, key, prompt, signal)
   let ws = await connectEvents({ getAuth, projectId: project.projectId, signal })
   let submitted
   let busyWaits = 0
@@ -757,8 +843,12 @@ async function prepareChat({
     const body = { text: turn.text, operationId: crypto.randomUUID() }
     if (MODEL_ID_RE.test(String(modelId || ""))) body.fundedModel = modelId
     if (imagesResolved.files.length) body.files = imagesResolved.files
+    // 新会话走项目内 chat 接口（/projects/:id/chats/:chat/prompt）；老映射/新建项目沿用项目默认对话
+    const promptPath = project.chatId
+      ? `/projects/${encodeURIComponent(project.projectId)}/chats/${encodeURIComponent(project.chatId)}/prompt`
+      : `/projects/${encodeURIComponent(project.projectId)}/prompt`
     try {
-      submitted = await api.call("POST", `/projects/${encodeURIComponent(project.projectId)}/prompt`, { body, signal })
+      submitted = await api.call("POST", promptPath, { body, signal })
       break
     } catch (error) {
       if (error?.code === "workspace_turn_busy" && busyWaits < 10) {
@@ -772,7 +862,7 @@ async function prepareChat({
         rebuildAllowed = false
         if (ws) { try { ws.channel.close() } catch {} ; ws = null }
         store.delete(uid, key)
-        project = await ensureProject(api, store, uid, key, prompt, signal)
+        project = await ensureSession(api, store, uid, key, prompt, signal)
         const rebuilt = turnFor(null)
         imagesResolved = await resolveImageFiles(rebuilt.images, { signal })
         turn = fitTurn(rebuilt, imagesResolved.omitted)
@@ -788,10 +878,11 @@ async function prepareChat({
     throw Object.assign(new Error(submitted?.message || "freecode 未接受提示词"), { status: 502 })
   }
   // 提交成功后再记录工具定义指纹，提交失败时下次仍会重发工具定义
-  store.set(uid, key, project.projectId, { toolFp: toolsFp })
+  store.set(uid, key, project.projectId, project.chatId ? { toolFp: toolsFp, chatId: project.chatId } : { toolFp: toolsFp })
   return {
     api,
     projectId: project.projectId,
+    chatId: project.chatId || null,
     modelId,
     channel: ws?.channel || null,
     pre: ws?.pre || [],
@@ -810,7 +901,7 @@ async function prepareChat({
  * 参数 prepared: prepareChat 的返回值；返回 Response。
  */
 export function beginTurn(prepared) {
-  const { api, projectId, modelId, channel, pre, initialIds, snapshotStatus, submittedId, acceptedAt, signal, parseTools, clientToolNames } = prepared
+  const { api, projectId, chatId, modelId, channel, pre, initialIds, snapshotStatus, submittedId, acceptedAt, signal, parseTools, clientToolNames } = prepared
   const baseTaskTurnId = snapshotStatus?.taskTurn?.id
   let writer = null
   let closed = false
@@ -1176,7 +1267,11 @@ export function beginTurn(prepared) {
       if (state.done) return "finished"
       let data
       try {
-        data = await api.call("GET", `/projects/${encodeURIComponent(projectId)}`, {
+        // 项目内 chat 会话轮询 chat 快照；老映射/新建项目沿用项目快照
+        const snapPath = chatId
+          ? `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}`
+          : `/projects/${encodeURIComponent(projectId)}`
+        data = await api.call("GET", snapPath, {
           query: { history: "page" },
           signal: abortCtl.signal,
         })
@@ -1199,7 +1294,10 @@ export function beginTurn(prepared) {
   /** 通知 freecode 后端取消生成（尽力而为） */
   async function cancelRemote() {
     try {
-      await api.call("POST", `/projects/${encodeURIComponent(projectId)}/cancel`, { body: {} })
+      const cancelPath = chatId
+        ? `/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/cancel`
+        : `/projects/${encodeURIComponent(projectId)}/cancel`
+      await api.call("POST", cancelPath, { body: {} })
     } catch {}
   }
 

@@ -372,26 +372,48 @@ export function fitPromptParts(parts, compactToolsBlock = "", max = MAX_PROMPT_C
     { status: 400 },
   )
   const seps = 2 * Math.max(0, list.length - 1)
-  const fixedLen = list.reduce((sum, part, i) => sum + (i === toolsIndex || i === bodyIndex ? 0 : part.text.length), seps)
+  /** 拼接固定部分（非 tools/body）长度（含分隔符） */
+  const countFixed = (items) => items.reduce((sum, part, i) => sum + (i === toolsIndex || i === bodyIndex ? 0 : part.text.length), seps)
+  let fixedLen = countFixed(list)
+  const origTools = toolsIndex >= 0 ? list[toolsIndex].text : ""
+  const origBody = bodyIndex >= 0 ? list[bodyIndex].text : ""
+  const bodyFloor = Math.min(origBody.length, 1000)
+  const toolsFloor = toolsIndex >= 0 ? Math.min(origTools.length, 2000) : 0
+  // 0) 系统提示等固定内容本身超出预算：优先裁剪 system（保留头尾），至少给正文与工具定义留出最小空间
+  if (fixedLen + bodyFloor + toolsFloor > max) {
+    const beforeFixed = fixedLen
+    let excess = fixedLen + bodyFloor + toolsFloor - max
+    const fixedIndexes = list
+      .map((_, i) => i)
+      .filter((i) => i !== toolsIndex && i !== bodyIndex)
+      .sort((a, b) => (list[a].kind === "system" ? 0 : 1) - (list[b].kind === "system" ? 0 : 1))
+    for (const i of fixedIndexes) {
+      if (excess <= 0) break
+      const textPart = list[i].text
+      if (!textPart.length) continue
+      const keep = Math.max(0, textPart.length - excess)
+      excess -= textPart.length - keep
+      list[i] = { ...list[i], text: clipText(textPart, keep) }
+    }
+    fixedLen = countFixed(list)
+    if (fixedLen + bodyFloor + toolsFloor > max) throw tooLong(`系统提示与本轮要求共 ${fixedLen} 字符，无法容纳正文`)
+    console.log(`[freecode] 系统提示等固定内容 ${beforeFixed} 字符超出预算，已裁剪为 ${fixedLen} 字符（保留头尾）`)
+  }
   const allowance = max - fixedLen
   if (allowance <= 0) throw tooLong(`系统提示与本轮要求已占 ${fixedLen} 字符，无法容纳正文`)
 
-  const origTools = toolsIndex >= 0 ? list[toolsIndex].text : ""
-  const origBody = bodyIndex >= 0 ? list[bodyIndex].text : ""
   // 2) 无工具定义：直接裁正文
   if (toolsIndex < 0) {
-    if (bodyIndex < 0) throw tooLong(`系统提示与本轮要求共 ${text.length} 字符`)
-    if (allowance < 200) throw tooLong(`系统提示与本轮要求已占 ${fixedLen} 字符，无法容纳正文`)
+    if (bodyIndex < 0) return join(list)
     const bodyText = clipText(origBody, allowance)
     return join(list.map((part, i) => (i === bodyIndex ? { ...part, text: bodyText } : part)))
   }
   // 3) 工具定义超预算：先压缩，再截断
-  const bodyFloor = bodyIndex >= 0 ? Math.min(origBody.length, 1000) : 0
   let toolsText = origTools
   if (toolsText.length > allowance - bodyFloor) {
     if (compactToolsBlock && compactToolsBlock.length < toolsText.length) toolsText = compactToolsBlock
     const cap = allowance - bodyFloor
-    if (cap < 200) throw tooLong(`系统提示与工具定义已占 ${max - allowance} 字符，无法容纳正文`)
+    if (cap <= 0) throw tooLong(`系统提示与工具定义已占 ${max - allowance} 字符，无法容纳正文`)
     if (toolsText.length > cap) {
       const suffix = "\n…（工具定义过长已截断；未列出的工具不可调用）"
       toolsText = cap > suffix.length + 20

@@ -1,6 +1,6 @@
 {
   "name": "magpie-freecode",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Agent2API (magpie) script plugin for freecode.sh: device-code login with DPoP, auto token refresh, funded model list, chat streaming, reasoning output, simulated tool calls and image input.",
   "repository": {
     "type": "git",
