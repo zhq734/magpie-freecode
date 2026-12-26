@@ -27,6 +27,9 @@ export function apiError(status, data, text) {
   if (code) error.code = code
   const retryAfter = Number(errObj?.retry_after_seconds)
   if (Number.isFinite(retryAfter) && retryAfter > 0) error.resetAt = Date.now() + retryAfter * 1000
+  // 前端错误（如 project_delete_rate_limited）用 retryAfterMs 表示毫秒级重试等待
+  const retryAfterMs = Number(errObj?.retryAfterMs ?? errObj?.retry_after_ms)
+  if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) error.resetAt = Date.now() + retryAfterMs
   const resetsAt = errObj?.resetsAt ?? errObj?.resets_at
   if (resetsAt !== undefined && resetsAt !== null) {
     const at = typeof resetsAt === "number" ? (resetsAt < 1e11 ? resetsAt * 1000 : resetsAt) : Date.parse(resetsAt)

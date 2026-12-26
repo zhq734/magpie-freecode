@@ -198,6 +198,25 @@ describe("chat 工具函数（src/chat.mjs）", () => {
     expect(createSessionStore(dir).get("u1", "k1")).toBeNull()
   })
 
+  test("createSessionStore entries 按 at 升序返回映射（供旧项目回收）", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const dir = mkdtempSync(join(tmpdir(), "fc-store-"))
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify({
+      u1: {
+        kNew: { projectId: "p3", at: 300 },
+        kOld: { projectId: "p1", at: 100 },
+        kMid: { projectId: "p2", at: 200 },
+        kEmpty: { at: 50 },
+      },
+    }))
+    const entries = createSessionStore(dir).entries("u1")
+    expect(entries.map((item) => item.key)).toEqual(["kOld", "kMid", "kNew"])
+    expect(entries[0].projectId).toBe("p1")
+    expect(createSessionStore(dir).entries("other")).toEqual([])
+  })
+
   test("errorResponse：401 带 signIn 与 x-magpie-sign-in，429 带 retry-after", async () => {
     const err401 = errorResponse(Object.assign(new Error("登录已失效"), { signIn: "expired" }))
     expect(err401.status).toBe(401)
@@ -215,6 +234,9 @@ describe("chat 工具函数（src/chat.mjs）", () => {
     expect(err.message).toBe("到上限了")
     expect(err.resetAt).toBeGreaterThan(Date.now() + 25_000)
     expect(apiError(401, { code: "SIGN_IN_REQUIRED" }, "").signIn).toBe("expired")
+    const del = apiError(429, { code: "project_delete_rate_limited", message: "删除太频繁", retryAfterMs: 1500 }, "")
+    expect(del.resetAt).toBeGreaterThan(Date.now() + 1000)
+    expect(del.resetAt).toBeLessThan(Date.now() + 2000)
   })
 })
 
@@ -889,6 +911,155 @@ describe("prepareChat 字符上限与会话映射（src/chat.mjs）", () => {
       expect(saved?.toolFp).toBe(fingerprint)
     } finally {
       globalThis.WebSocket = realWs
+    }
+  })
+})
+
+describe("20-project limit 自动回收（src/chat.mjs）", () => {
+  const LIMIT_BODY = { message: "You’ve reached the 20-project limit. Open an existing project or delete one you no longer need to make room." }
+
+  /** 构造 JSON 响应 */
+  function json(status, data) {
+    return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
+  }
+
+  /** 构造 prepareChat 测试上下文：mock fetch 交给 handler，WebSocket 直接抛错避免真实连接 */
+  async function setupRecycle(sessions, handler) {
+    const { mkdtempSync, writeFileSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const dir = mkdtempSync(join(tmpdir(), "fc-recycle-"))
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(sessions || {}))
+    const dpopKey = await generateDpopKey()
+    const auth = { uid: "u-rec", access: "AT", refresh: "rt", expires: Date.now() + 3600_000, dpopKey }
+    const calls = []
+    globalThis.fetch = async (url, init = {}) => {
+      const path = new URL(String(url)).pathname
+      const method = init.method || "GET"
+      calls.push(`${method} ${path}`)
+      return handler(method, path)
+    }
+    const realWs = globalThis.WebSocket
+    globalThis.WebSocket = class { constructor() { throw new Error("no ws") } }
+    const ctx = { directory: dir, client: { auth: { get: async () => ({ data: auth }), set: async () => ({ data: true }) } } }
+    const prompt = extractPrompt([{ role: "user", content: "你好" }])
+    const options = { ctx, getAuth: async () => auth, refresher: createRefreshManager(ctx), modelId: "free", prompt }
+    return { dir, options, calls, restore: () => { globalThis.WebSocket = realWs } }
+  }
+
+  /** 调用 prepareChat 并捕获抛出的错误（成功返回 null） */
+  async function prepareError(options) {
+    try {
+      await _internal.prepareChat(options)
+      return null
+    } catch (error) {
+      return error
+    }
+  }
+
+  test("遇 20-project limit 时回收最久未用的映射项目后重试成功", async () => {
+    const sessions = {
+      "u-rec": {
+        "k-old": { projectId: "proj-old", at: 100 },
+        "k-mid": { projectId: "proj-mid", at: 200 },
+        "k-new": { projectId: "proj-recent", at: 300 },
+      },
+    }
+    let creates = 0
+    const env = await setupRecycle(sessions, (method, path) => {
+      if (method === "POST" && path === "/api/workspace/projects") {
+        creates += 1
+        return creates === 1 ? json(429, LIMIT_BODY) : json(200, { project: { id: "proj-new" } })
+      }
+      if (method === "DELETE" && path === "/api/workspace/projects/proj-old") return json(200, { ok: true })
+      if (method === "POST" && path === "/api/workspace/projects/proj-new/prompt") {
+        return json(200, { accepted: true, acceptedAt: Date.now(), submittedPrompt: { id: "m-sub" } })
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    try {
+      const prepared = await _internal.prepareChat(env.options)
+      expect(prepared.projectId).toBe("proj-new")
+      expect(env.calls.slice(0, 3)).toEqual([
+        "POST /api/workspace/projects",
+        "DELETE /api/workspace/projects/proj-old",
+        "POST /api/workspace/projects",
+      ])
+      const store = createSessionStore(env.dir)
+      expect(store.get("u-rec", "k-old")).toBeNull()
+      expect(store.get("u-rec", "k-mid")?.projectId).toBe("proj-mid")
+      expect(store.get("u-rec", "k-new")?.projectId).toBe("proj-recent")
+      const key = await sessionKey("", "你好")
+      expect(store.get("u-rec", key)?.projectId).toBe("proj-new")
+    } finally {
+      env.restore()
+    }
+  })
+
+  test("没有可回收项目时返回 400 并透出上游原文（不触发 429 路由冷却）", async () => {
+    const env = await setupRecycle({}, (method, path) => {
+      if (method === "POST" && path === "/api/workspace/projects") return json(429, LIMIT_BODY)
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    try {
+      const error = await prepareError(env.options)
+      expect(error?.status).toBe(400)
+      expect(error?.code).toBe("project_limit_reached")
+      expect(error?.message).toContain("20-project limit")
+      expect(error?.message).toContain("没有可回收的旧会话项目")
+      expect(env.calls.some((c) => c.startsWith("DELETE"))).toBe(false)
+    } finally {
+      env.restore()
+    }
+  })
+
+  test("删除旧项目被限流时按 retryAfterMs 等待后重试一次；仍失败返回 400 且保留映射", async () => {
+    const sessions = { "u-rec": { "k-old": { projectId: "proj-old", at: 100 } } }
+    let creates = 0
+    let deletes = 0
+    const env = await setupRecycle(sessions, (method, path) => {
+      if (method === "POST" && path === "/api/workspace/projects") {
+        creates += 1
+        return creates === 1 ? json(429, LIMIT_BODY) : json(200, { project: { id: "proj-new" } })
+      }
+      if (method === "DELETE" && path === "/api/workspace/projects/proj-old") {
+        deletes += 1
+        return deletes === 1
+          ? json(429, { code: "project_delete_rate_limited", message: "删除太频繁", retryAfterMs: 5 })
+          : json(200, { ok: true })
+      }
+      if (method === "POST" && path === "/api/workspace/projects/proj-new/prompt") {
+        return json(200, { accepted: true, acceptedAt: Date.now(), submittedPrompt: { id: "m-sub" } })
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    try {
+      const prepared = await _internal.prepareChat(env.options)
+      expect(prepared.projectId).toBe("proj-new")
+      expect(deletes).toBe(2)
+    } finally {
+      env.restore()
+    }
+
+    let deletes2 = 0
+    const env2 = await setupRecycle(sessions, (method, path) => {
+      if (method === "POST" && path === "/api/workspace/projects") return json(429, LIMIT_BODY)
+      if (method === "DELETE" && path === "/api/workspace/projects/proj-old") {
+        deletes2 += 1
+        return json(429, { code: "project_delete_rate_limited", message: "删除太频繁", retryAfterMs: 5 })
+      }
+      throw new Error(`unexpected ${method} ${path}`)
+    })
+    try {
+      const error = await prepareError(env2.options)
+      expect(error?.status).toBe(400)
+      expect(error?.code).toBe("project_delete_rate_limited")
+      expect(error?.message).toContain("删除旧项目被限流")
+      expect(error?.message).toContain("删除太频繁")
+      expect(deletes2).toBe(2)
+      expect(createSessionStore(env2.dir).get("u-rec", "k-old")?.projectId).toBe("proj-old")
+    } finally {
+      env2.restore()
     }
   })
 })

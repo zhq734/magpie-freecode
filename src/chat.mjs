@@ -35,6 +35,12 @@ const POLL_INTERVAL_MS = 1500
 const POLL_MAX_FAILURES = 5
 /** tool_calls 流式 arguments 分片长度（按 OpenAI 标准：首帧声明 id/name，arguments 随后增量下发） */
 const TOOL_ARGUMENT_CHUNK = 64
+/** 新建项目遇 20-project limit 时，单次请求最多自动回收的旧会话项目数 */
+const PROJECT_RECYCLE_MAX = 3
+/** 删除项目被限流（project_delete_rate_limited）时的默认等待：freecode 前端用 5s 起 */
+const DELETE_RETRY_DEFAULT_MS = 5_000
+/** 删除项目限流后最多等待 6 秒，避免一次请求阻塞过久 */
+const DELETE_RETRY_MAX_WAIT_MS = 6_000
 
 /**
  * 从 chat/completions 的 messages 中提取 system 文本、首条与最后一条 user 文本及归一化条目。
@@ -220,6 +226,16 @@ export function createSessionStore(directory) {
         save()
       }
     },
+    /** 列出某账号的全部会话映射（按 at 从旧到新排序，供 20-project limit 回收最久未用项目） */
+    entries(uid) {
+      load()
+      const map = data?.[uid]
+      if (!map || typeof map !== "object") return []
+      return Object.entries(map)
+        .map(([key, value]) => ({ key, projectId: value?.projectId ? String(value.projectId) : "", at: Number(value?.at) || 0 }))
+        .filter((item) => item.projectId)
+        .sort((a, b) => a.at - b.at)
+    },
   }
 }
 
@@ -242,7 +258,70 @@ function safeUid(auth) {
 }
 
 /**
+ * 判断错误是否是 freecode 的账号项目总数上限（20-project limit）。
+ * 参数 error: api.call 抛出的错误；返回布尔值。
+ */
+function isProjectLimit(error) {
+  return /project limit/i.test(String(error?.message || ""))
+}
+
+/**
+ * 构造项目上限/回收失败错误：透出上游原文，status 固定 400
+ * （避免宿主按 429 把整条路由冷却 10 分钟，用户删项目后可立即重试）。
+ * 参数 message: 给用户的中文说明（含上游原文）；参数 code: 错误码；返回 Error。
+ */
+function projectLimitError(message, code) {
+  return Object.assign(new Error(message), { status: 400, code })
+}
+
+/**
+ * 回收一个最久未用的会话项目：DELETE 项目并清理映射；404 视为已不存在；
+ * 删除被限流（project_delete_rate_limited）时按 retryAfterMs 等待后重试一次。
+ * 参数 api: createApi 的返回值；参数 store: 会话存储；参数 uid: 账号；
+ * 参数 candidate: store.entries 的一项（{ key, projectId }）；参数 signal: 取消信号；
+ * 返回布尔值（true 表示确实删除/清理了映射）。
+ */
+async function recycleProject(api, store, uid, candidate, signal) {
+  const path = `/projects/${encodeURIComponent(candidate.projectId)}`
+  let removed = true
+  /** 调 DELETE；404 视为项目已不存在（只清理映射） */
+  const remove = async () => {
+    try {
+      await api.call("DELETE", path, { signal })
+      removed = true
+    } catch (error) {
+      if (error?.status === 404) {
+        removed = false
+        return
+      }
+      throw error
+    }
+  }
+  try {
+    await remove()
+  } catch (error) {
+    if (error?.code !== "project_delete_rate_limited") throw error
+    const waitMs = error?.resetAt
+      ? Math.min(Math.max(error.resetAt - Date.now(), 0), DELETE_RETRY_MAX_WAIT_MS)
+      : DELETE_RETRY_DEFAULT_MS
+    await sleep(waitMs, signal)
+    try {
+      await remove()
+    } catch (retryError) {
+      throw projectLimitError(
+        `freecode 删除旧项目被限流（${candidate.projectId}），请稍后重试。上游原文：${retryError?.message || retryError}`,
+        "project_delete_rate_limited",
+      )
+    }
+  }
+  store.delete(uid, candidate.key)
+  return removed
+}
+
+/**
  * 获取或创建会话对应的 freecode 项目（映射只在提交成功后由调用方写入，避免失败留下空项目映射）。
+ * 新建项目遇到 20-project limit 时，自动回收最久未用的映射项目（最多 PROJECT_RECYCLE_MAX 个）后重试；
+ * 无法回收时抛 status=400 并透出上游原文。
  * 参数 api: createApi 的返回值；参数 store: 会话存储；参数 uid/key: 账号与会话键；
  * 参数 prompt: 提取后的提示词；参数 signal: 取消信号；
  * 返回 { projectId, created }。
@@ -250,13 +329,33 @@ function safeUid(auth) {
 async function ensureProject(api, store, uid, key, prompt, signal) {
   const existing = store.get(uid, key)
   if (existing?.projectId) return { projectId: String(existing.projectId), created: false }
-  const clientId = crypto.randomUUID()
-  const res = await api.call("POST", "/projects", {
-    body: { readablePreviewHost: true, id: clientId, name: projectName(prompt) },
-    signal,
-  })
-  const projectId = res?.project?.id || res?.projectId || res?.id || clientId
-  return { projectId: String(projectId), created: true }
+  let recycled = 0
+  for (;;) {
+    const clientId = crypto.randomUUID()
+    try {
+      const res = await api.call("POST", "/projects", {
+        body: { readablePreviewHost: true, id: clientId, name: projectName(prompt) },
+        signal,
+      })
+      const projectId = res?.project?.id || res?.projectId || res?.id || clientId
+      return { projectId: String(projectId), created: true }
+    } catch (error) {
+      if (!isProjectLimit(error)) throw error
+      const candidate = store.entries(uid).find((item) => item.key !== key)
+      if (!candidate || recycled >= PROJECT_RECYCLE_MAX) {
+        const hint = recycled ? `已自动回收 ${recycled} 个最旧会话项目仍不足` : "没有可回收的旧会话项目"
+        throw projectLimitError(
+          `freecode 项目数已达上限（${hint}），请到 freecode.sh 网页端删除不再使用的项目后重试。上游原文：${error.message}`,
+          "project_limit_reached",
+        )
+      }
+      const removed = await recycleProject(api, store, uid, candidate, signal)
+      if (removed) {
+        recycled += 1
+        console.log(`[freecode] 项目数已达上限，已自动回收最久未用的项目 ${candidate.projectId}`)
+      }
+    }
+  }
 }
 
 /**

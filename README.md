@@ -1,6 +1,6 @@
 # magpie-freecode — Agent2API 的 freecode.sh 脚本插件
 
-![version](https://img.shields.io/badge/version-0.2.4-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+![version](https://img.shields.io/badge/version-0.2.5-blue) [![license](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 仓库：<https://github.com/zhq734/magpie-freecode>（打有 `magpie-plugin` topic，可在 Agent2API / Magpie 插件市场第三方区发现）
 
@@ -83,6 +83,11 @@
 - **会话复用**：按 `system + 首条 user` 的哈希把会话映射到 freecode 项目（存 `sessions.json`）：新建项目时发送
   system + 工具定义 + 全量对话历史，复用项目时只发最后一条 assistant 之后的新消息（用户输入或工具结果）；
   命中 `session_not_fresh` 时会自动重建项目并发送全量历史重试一次。
+- **项目数上限（20-project limit）自动回收**：freecode 每个账号最多保留 20 个项目，插件为每个新会话新建一个项目。
+  新建项目遇到 `20-project limit` 时，插件会按 `sessions.json` 的最近使用时间自动 `DELETE` 最久未用的旧会话项目（单次请求最多回收 3 个、不回收当前会话），
+  清理映射后重试新建；删除被限流（`project_delete_rate_limited`）时按上游 `retryAfterMs` 等待（默认 5 秒、最多 6 秒）重试一次。
+  没有可回收项目或回收失败时，错误信息直接透出上游原文并返回 **400**（不再用 429，避免宿主把整条 freecode 路由冷却 10 分钟），
+  此时请到 freecode.sh 网页端删除不再使用的项目后重试。
 - **取消**：客户端中断时尝试调用 `/cancel`（宿主 fetch 绑定已中止的请求信号时该调用会失败，不影响后续请求）。
 
 ## 开发 / 测试
